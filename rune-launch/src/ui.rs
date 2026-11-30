@@ -220,10 +220,14 @@ impl State {
             .position(|module| module.kind == Some(ModuleKind::Apps))
     }
 
-    /// Nothing shows before the first key: just the bar and the tabs. dmenu lists its
-    /// lines straight away.
+    /// Nothing shows before the first key on the "All" tab: just the bar and the tabs.
+    /// A module tab lists its entries, and the Clipboard tab lists the last few copies.
+    /// dmenu lists its lines straight away.
     fn list_shown(&self) -> bool {
-        self.has_query() || self.dmenu.is_some()
+        self.has_query()
+            || self.dmenu.is_some()
+            || matches!(self.tabs[self.active], Tab::Module(m)
+                if self.modules[m].kind == Some(ModuleKind::Clipboard))
     }
 
     /// The most used apps, drawn as cards above the results while typing.
@@ -266,12 +270,20 @@ impl State {
         }
     }
 
-    /// The hits of the active tab: the merged "All" list, or one module's ranking.
+    /// The hits of the active tab: the merged "All" list, or one module's ranking. The
+    /// Clipboard tab lists only its most recent copies until something is typed.
     fn tab_hits(&self) -> Vec<Hit> {
         let ranked = self.ranked();
         match self.tabs[self.active] {
             Tab::All => merge(&self.modules, &ranked, self.has_query()),
-            Tab::Module(m) => ranked[m].hits.iter().map(|&(_, i)| (m, i)).collect(),
+            Tab::Module(m) => {
+                let hits = ranked[m].hits.iter().map(|&(_, i)| (m, i));
+                if self.modules[m].kind == Some(ModuleKind::Clipboard) && !self.has_query() {
+                    hits.take(self.config.clipboard.recent.max(1)).collect()
+                } else {
+                    hits.collect()
+                }
+            }
         }
     }
 
@@ -305,8 +317,26 @@ impl State {
         hits.get(position.min(hits.len() - 1)).copied()
     }
 
+    /// Rows on screen. The Clipboard tab makes room for its recent copies before typing.
     fn visible_rows(&self) -> usize {
-        self.config.rows.max(1)
+        let rows = self.config.rows.max(1);
+        if self.clipboard_idle() {
+            rows.max(
+                self.tab_hits()
+                    .len()
+                    .min(self.config.clipboard.recent.max(1)),
+            )
+        } else {
+            rows
+        }
+    }
+
+    /// The Clipboard tab, nothing typed.
+    fn clipboard_idle(&self) -> bool {
+        !self.has_query()
+            && self.dmenu.is_none()
+            && matches!(self.tabs[self.active], Tab::Module(m)
+                if self.modules[m].kind == Some(ModuleKind::Clipboard))
     }
 
     /// The visible entry under `position`, owned (a clone), with its module index.
@@ -1149,6 +1179,49 @@ mod tests {
         rt.state.activate_hit(hit);
         assert_eq!(printed(&rt), ["ab"]);
         assert_eq!(exit_code(&rt), Some(0));
+    }
+
+    fn clipboard_runtime(count: usize) -> Runtime<State> {
+        let lines: Vec<String> = (0..count).map(|i| format!("entry {i}")).collect();
+        let mut module = Module::new(
+            "Clipboard",
+            "",
+            crate::entries::dmenu_entries(&lines.join("\n")),
+        );
+        module.kind = Some(ModuleKind::Clipboard);
+        let mut state = State::new(
+            vec![module],
+            vec![Tab::Module(0)],
+            0,
+            Config::default(),
+            IconResolver::new(None, 64),
+            None,
+            false,
+            None,
+        );
+        state.host = Host::fake();
+        let mut rt = Runtime::new(
+            state,
+            view,
+            (680.0, 500.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        rt.window_focus(true);
+        rt.frame(0.0);
+        rt
+    }
+
+    #[test]
+    fn clipboard_lists_the_last_ten_before_typing() {
+        let rt = clipboard_runtime(12);
+        assert!(rt.state.list_shown());
+        assert_eq!(rt.state.len(), 10);
+        assert_eq!(rt.state.visible_rows(), 10);
+        assert_eq!(rt.state.entry_at(0).unwrap().1.name, "entry 0");
+        assert_eq!(rt.state.entry_at(9).unwrap().1.name, "entry 9");
     }
 
     #[test]

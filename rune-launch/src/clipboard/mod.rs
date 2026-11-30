@@ -21,6 +21,8 @@ const PREVIEW_LIMIT: usize = 200;
 pub struct ClipboardConfig {
     /// Number of (non-secret) entries kept in the history.
     pub max_entries: usize,
+    /// Entries listed before anything is typed (the Clipboard tab and `launch cliphist`).
+    pub recent: usize,
     /// Clipboard contents larger than this many bytes are not recorded.
     pub max_bytes: usize,
     /// Treat entries that look like passwords or tokens as secrets.
@@ -35,6 +37,7 @@ impl Default for ClipboardConfig {
     fn default() -> Self {
         Self {
             max_entries: 500,
+            recent: 10,
             max_bytes: 1 << 20,
             detect_secrets: true,
             secret_ttl: 30,

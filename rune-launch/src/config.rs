@@ -243,6 +243,8 @@ shutdown = "systemctl poweroff"
 # Clipboard history, recorded by `launch cliphist daemon`.
 [clipboard]
 max_entries = 500
+# Entries listed before you type (the Clipboard tab and `launch cliphist`).
+recent = 10
 # Larger clipboard contents are skipped.
 max_bytes = 1048576
 # Passwords/tokens (password manager hint or heuristics) are kept in memory
