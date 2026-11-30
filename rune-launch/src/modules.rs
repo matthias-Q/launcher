@@ -5,8 +5,8 @@ use std::{
 };
 
 use nucleo_matcher::{
-    Matcher, Utf32Str,
     pattern::{CaseMatching, Normalization, Pattern},
+    Matcher, Utf32Str,
 };
 use serde::Deserialize;
 
@@ -35,6 +35,8 @@ pub enum ModuleKind {
 pub struct Module {
     pub title: &'static str,
     pub placeholder: &'static str,
+    /// Which module this is; `None` for dmenu and test modules.
+    pub kind: Option<ModuleKind>,
     /// Filled on first use from `loading` when the entries load in the background.
     entries: OnceCell<Vec<Entry>>,
     loading: RefCell<Option<JoinHandle<Vec<Entry>>>>,
@@ -56,6 +58,7 @@ impl Module {
         Self {
             title,
             placeholder,
+            kind: None,
             entries: OnceCell::from(entries),
             loading: RefCell::default(),
             compute: None,
@@ -95,7 +98,7 @@ impl Module {
     }
 
     pub fn load(kind: ModuleKind, icon_size: u32, config: &Config) -> Self {
-        match kind {
+        let mut module = match kind {
             ModuleKind::Calc => Self {
                 compute: Some(calc::entries),
                 ..Self::new("Calc", "Calculate…", Vec::new())
@@ -140,7 +143,9 @@ impl Module {
                     clipboard::clipboard_entries(),
                 )
             },
-        }
+        };
+        module.kind = Some(kind);
+        module
     }
 
     pub fn dmenu(input: &str) -> Self {
@@ -271,6 +276,14 @@ impl Module {
             .into_iter()
             .map(|(strong, _, i)| (strong, i))
             .collect()
+    }
+
+    /// How often and when the entry was launched.
+    pub fn usage(&self, entry: &Entry) -> entries::Use {
+        self.history
+            .as_ref()
+            .map(|history| history.borrow().get(&entry.id))
+            .unwrap_or_default()
     }
 
     /// Whether `entry` was ever used, for modules that only show recent entries in "All".

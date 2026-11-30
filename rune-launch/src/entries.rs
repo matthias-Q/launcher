@@ -300,6 +300,15 @@ pub struct History {
     uses: HashMap<String, Use>,
 }
 
+impl Default for History {
+    fn default() -> Self {
+        Self {
+            path: None,
+            uses: HashMap::new(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct Use {
     pub count: u32,

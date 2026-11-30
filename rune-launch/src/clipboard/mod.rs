@@ -1,10 +1,10 @@
 //! Clipboard history: a daemon records every copied text, the module lists it.
 //! Passwords and tokens are kept apart and forgotten after a short time.
-//!
-//! Rune port delta: the recording side (backend/daemon/secret/service) is not ported; only the
-//! read/list/delete/clear store and module survive, so this exposes history written by the
-//! original launch's daemon.
 
+pub mod backend;
+pub mod daemon;
+pub mod secret;
+pub mod service;
 pub mod store;
 
 use serde::Deserialize;

@@ -1,8 +1,8 @@
 use std::{env, fs, path::PathBuf};
 
-use rune::Color;
 use rune::color::srgb_decode;
-use serde::{Deserialize, Deserializer, de::Error};
+use rune::Color;
+use serde::{de::Error, Deserialize, Deserializer};
 
 use crate::{
     clipboard::ClipboardConfig, emoji::EmojiAction, modules::ModuleKind, power::PowerConfig,
@@ -40,9 +40,16 @@ pub struct Config {
     pub all_tab: bool,
     /// Window width in logical pixels.
     pub width: f32,
-    /// Number of result rows shown at once; the window height follows from it.
+    /// Number of result rows shown at once; the window height follows from it, and
+    /// the home card grid fills the same area.
     pub rows: usize,
     pub row_height: f32,
+    /// Show the most used apps as cards above the results while typing.
+    pub cards: bool,
+    /// Number of quick cards above the results.
+    pub card_columns: usize,
+    /// Height of a quick card.
+    pub card_height: f32,
     pub input_height: f32,
     pub padding: f32,
     pub corner_radius: f32,
@@ -125,6 +132,9 @@ impl Default for Config {
             width: 680.,
             rows: 8,
             row_height: 48.,
+            cards: true,
+            card_columns: 3,
+            card_height: 88.,
             input_height: 46.,
             padding: 14.,
             corner_radius: 8.,
@@ -169,6 +179,9 @@ impl Default for Colors {
 
 pub const TAB_HEIGHT: f32 = 30.;
 
+/// Space between cards in the home grid.
+pub const CARD_GAP: f32 = 10.;
+
 /// Commented example config, printed by `launch --default-config`.
 pub const EXAMPLE: &str = r##"# ~/.config/launch/config.toml
 
@@ -183,6 +196,11 @@ all_tab = true
 width = 680
 rows = 8
 row_height = 48
+# Quick cards: the most used apps, above the results while you type.
+# Nothing shows before the first key: just the bar and the tabs.
+cards = true
+card_columns = 3
+card_height = 88
 input_height = 46
 padding = 14
 corner_radius = 8
@@ -271,6 +289,16 @@ impl Config {
         })
     }
 
+    /// The window height before anything is typed: the bar and the tabs.
+    pub fn home_height(&self, show_tabs: bool) -> f32 {
+        let tabs = if show_tabs {
+            TAB_HEIGHT + self.padding
+        } else {
+            0.
+        };
+        self.padding * 3. + self.input_height + tabs
+    }
+
     pub fn window_height(&self, show_tabs: bool) -> f32 {
         let tabs = if show_tabs {
             TAB_HEIGHT + self.padding
@@ -320,10 +348,7 @@ mod tests {
     #[test]
     fn parses_hex_colors() {
         assert_eq!(parse_hex("#ff0080"), Some(rgb(255, 0, 128)));
-        assert_eq!(
-            parse_hex("#ff008040"),
-            Some(rgba(64, 255, 0, 128))
-        );
+        assert_eq!(parse_hex("#ff008040"), Some(rgba(64, 255, 0, 128)));
         assert_eq!(parse_hex("ff0080"), None);
         assert_eq!(parse_hex("#ff00"), None);
     }

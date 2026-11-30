@@ -6,12 +6,34 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use rune::tok::type_;
-use rune::{Color, El, Key, KeyEvent, Tx, col, el, row, spacer, text, text_input};
+use rune::{
+    col, el, row, spacer, text, text_input, Align, Beat, Color, Easing, El, Key, KeyEvent,
+    Sequence, Tx,
+};
 
-use crate::config::Config;
+use crate::config::{Config, CARD_GAP};
 use crate::entries::{Action, Entry, EntryIcon};
 use crate::icons::IconResolver;
-use crate::modules::{Hit, Module, Ranked, Tab, merge};
+use crate::modules::{merge, Hit, Module, ModuleKind, Ranked, Tab};
+
+/// Home cards fade and scale in, one after another, as the grid mounts.
+const CARD_IN: [Beat; 2] = [
+    Beat::new(0.0).opacity(0.0).scale(0.94),
+    Beat::new(0.28)
+        .opacity(1.0)
+        .scale(1.0)
+        .easing(Easing::EASE_OUT),
+];
+
+/// Drop shadow under the floating surfaces.
+fn shadow() -> Color {
+    Color {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 0.35,
+    }
+}
 
 /// Readout for dmenu mode: flagged from the CLI.
 #[derive(Clone, Debug, Default)]
@@ -95,6 +117,12 @@ impl Default for Host {
     }
 }
 
+/// A captured desktop and the monitor it came from, in physical root pixels.
+pub struct Backdrop {
+    pub pixels: rune::Pixels,
+    pub monitor: crate::backdrop::Monitor,
+}
+
 /// Everything the launcher window shows and how the user drives it.
 pub struct State {
     pub modules: Vec<Module>,
@@ -107,7 +135,7 @@ pub struct State {
     pub rounded: bool,
     /// The captured desktop behind the window, blurred and tinted when `config.blur > 0`;
     /// headless runs inject the `glass` scene's synthetic desktop instead.
-    pub backdrop: Option<rune::Pixels>,
+    pub backdrop: Option<Backdrop>,
 
     pub query: rune::TextEdit,
     /// Bumped on remove/forget so rankings recompute even when the query is unchanged.
@@ -140,7 +168,7 @@ impl State {
         icons: IconResolver,
         dmenu: Option<DmenuOptions>,
         rounded: bool,
-        backdrop: Option<rune::Pixels>,
+        backdrop: Option<Backdrop>,
     ) -> Self {
         let mut query = rune::TextEdit::new("");
         query.focused = true;
@@ -185,8 +213,57 @@ impl State {
         !self.query.text.trim().is_empty()
     }
 
+    /// Index of the Apps module, when it is enabled.
+    fn apps(&self) -> Option<usize> {
+        self.modules
+            .iter()
+            .position(|module| module.kind == Some(ModuleKind::Apps))
+    }
+
+    /// Nothing shows before the first key: just the bar and the tabs. dmenu lists its
+    /// lines straight away.
+    fn list_shown(&self) -> bool {
+        self.has_query() || self.dmenu.is_some()
+    }
+
+    /// The most used apps, drawn as cards above the results while typing.
+    fn quick_apps(&self) -> Vec<Hit> {
+        let shown = self.config.cards
+            && self.has_query()
+            && self.dmenu.is_none()
+            && self
+                .apps()
+                .is_some_and(|apps| match self.tabs[self.active] {
+                    Tab::All => true,
+                    Tab::Module(m) => m == apps,
+                });
+        let Some(apps) = self.apps().filter(|_| shown) else {
+            return Vec::new();
+        };
+        // Cards ignore the query: the apps you use most, whatever you type.
+        let module = &self.modules[apps];
+        let mut used: Vec<(u32, u64, Hit)> = module
+            .entries()
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                let usage = module.usage(entry);
+                (usage.count > 0).then_some((usage.count, usage.last, (apps, index)))
+            })
+            .collect();
+        used.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+        used.into_iter()
+            .take(self.config.card_columns.max(1))
+            .map(|(_, _, hit)| hit)
+            .collect()
+    }
+
     fn len(&self) -> usize {
-        self.tab_hits().len()
+        if self.list_shown() {
+            self.tab_hits().len()
+        } else {
+            0
+        }
     }
 
     /// The hits of the active tab: the merged "All" list, or one module's ranking.
@@ -194,11 +271,7 @@ impl State {
         let ranked = self.ranked();
         match self.tabs[self.active] {
             Tab::All => merge(&self.modules, &ranked, self.has_query()),
-            Tab::Module(m) => ranked[m]
-                .hits
-                .iter()
-                .map(|&(_, i)| (m, i))
-                .collect(),
+            Tab::Module(m) => ranked[m].hits.iter().map(|&(_, i)| (m, i)).collect(),
         }
     }
 
@@ -215,7 +288,11 @@ impl State {
         if let Some(ranked) = cached {
             return ranked;
         }
-        let ranked: Vec<Ranked> = self.modules.iter().map(|module| module.rank(&query)).collect();
+        let ranked: Vec<Ranked> = self
+            .modules
+            .iter()
+            .map(|module| module.rank(&query))
+            .collect();
         *self.ranked_cache.borrow_mut() = Some((self.query_rev, query, ranked.clone()));
         ranked
     }
@@ -311,7 +388,11 @@ impl State {
     }
 
     /// Runs the entry's action. Recorded first; history already captured.
-    fn run(&mut self, module_index: usize, entry: &Entry) -> Result<(), Box<dyn std::error::Error>> {
+    fn run(
+        &mut self,
+        module_index: usize,
+        entry: &Entry,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         self.modules[module_index].record(entry);
         let copy_command = self.config.copy_command.as_deref();
         // Headless runs never execute side effects: spawning apps or writing the clipboard
@@ -361,6 +442,18 @@ impl State {
                 }
             }
         }
+    }
+
+    /// Launches a quick card's entry directly.
+    fn activate_hit(&mut self, hit: Hit) {
+        let Some((m, entry)) = self.entry_at_hit(hit) else {
+            return;
+        };
+        let result = self.run(m, &entry);
+        if let Err(err) = &result {
+            eprintln!("launch: {:?} failed: {err}", entry.name);
+        }
+        self.host.exit(if result.is_ok() { 0 } else { 1 });
     }
 
     fn activate(&mut self, keep_open: bool) {
@@ -527,7 +620,9 @@ impl State {
                     decode(format!("{name}@{SIZE}"), std::fs::read(&path).ok()?)
                 }
             }),
-            Some(EntryIcon::Image(png)) => decode(format!("image-{}@{}", smhash(png), SIZE), png.clone()),
+            Some(EntryIcon::Image(png)) => {
+                decode(format!("image-{}@{}", smhash(png), SIZE), png.clone())
+            }
         }
     }
 }
@@ -623,14 +718,17 @@ fn row_el(
         .gap(10.0)
         .center_y()
         .radius(6.0)
-        .fill(if on { colors.selected } else { Color::TRANSPARENT })
+        .fill(if on {
+            colors.selected
+        } else {
+            Color::TRANSPARENT
+        })
         .on_press(move |s: &mut State| s.select(position));
 
     match &entry.icon {
         Some(EntryIcon::Glyph(glyph)) => {
             row = row.child(
-                el()
-                    .size(config.icon_size, config.icon_size)
+                el().size(config.icon_size, config.icon_size)
                     .center()
                     .child(text(glyph).font(type_::BODY)),
             );
@@ -641,24 +739,13 @@ fn row_el(
             }
         }
     }
-    if all_tab {
-        row = row.child(
-            el()
-                .h(18.0)
-                .px(6.0)
-                .center_y()
-                .radius(5.0)
-                .fill(colors.input)
-                .child(
-                    text(module.title)
-                        .font(type_::LABEL)
-                        .color(colors.muted),
-                ),
-        );
-    }
-    let mut names = col().grow(1.0).center_y().gap(1.0);
-    names = names
-        .child(text(&entry.name).font(type_::BODY).color(name_color).truncate());
+    let mut names = col().grow(1.0).justify_center().gap(1.0);
+    names = names.child(
+        text(&entry.name)
+            .font(type_::BODY)
+            .color(name_color)
+            .truncate(),
+    );
     if let Some(comment) = comment {
         names = names.child(
             text(comment)
@@ -669,6 +756,16 @@ fn row_el(
     }
     row = row.child(names);
     row = row.child(spacer());
+    if all_tab {
+        row = row.child(
+            el().h(18.0)
+                .px(6.0)
+                .center_y()
+                .radius(5.0)
+                .fill(colors.input)
+                .child(text(module.title).font(type_::LABEL).color(colors.muted)),
+        );
+    }
     if marked {
         row = row.child(text("✓").font(type_::BODY).color(colors.accent));
     }
@@ -721,7 +818,8 @@ fn input_el(s: &State) -> El {
         .gap(10.0)
         .center_y()
         .radius(s.config.corner_radius)
-        .fill(colors.input);
+        .fill(colors.input)
+        .shadow(8.0, 24.0, shadow());
     if let Some(prompt) = prompt {
         row = row.child(text(&prompt).font(type_::BODY).color(colors.accent));
     }
@@ -777,16 +875,95 @@ fn tabs_el(s: &State) -> El {
     tabs
 }
 
-pub fn view(s: &State, _: &mut rune::Cx<State>) -> El {
+/// The list in its own card under the bar.
+fn results_el(s: &State) -> El {
+    let config = &s.config;
+    col()
+        .key("results")
+        .w_full()
+        .h(s.visible_rows() as f32 * config.row_height)
+        .radius(config.corner_radius)
+        .fill(config.colors.input)
+        .shadow(10.0, 30.0, shadow())
+        .child(rows_el(s))
+}
+
+/// The most used apps as one row of cards above the results.
+fn quick_cards_el(s: &State, hits: &[Hit]) -> El {
+    let config = &s.config;
+    let columns = config.card_columns.max(1);
+    let inner = config.width - 2.0 * config.padding;
+    let width = (inner - CARD_GAP * (columns as f32 - 1.0)) / columns as f32;
+    let mut row = row().key("quick-cards").w_full().gap(CARD_GAP);
+    for (slot, hit) in hits.iter().take(columns).enumerate() {
+        row = row.child(card_el(s, *hit, slot, width));
+    }
+    row
+}
+
+/// One quick card: the icon over the name. A press launches the app.
+fn card_el(s: &State, hit: Hit, slot: usize, width: f32) -> El {
+    let config = &s.config;
+    let colors = &config.colors;
+    let (m, i) = hit;
+    let module = &s.modules[m];
+    let ranked = s.ranked();
+    let entry = ranked[m].entry(module, i);
+
+    let mut card = col()
+        .key(format!("card-{slot}"))
+        .w(width)
+        .h(config.card_height)
+        .padding(6.0)
+        .gap(6.0)
+        .radius(config.corner_radius)
+        .fill(colors.input)
+        .border(1.0, colors.input)
+        .center()
+        .on_press(move |s: &mut State| s.activate_hit(hit));
+    if config.animations {
+        card = card.sequence(Sequence::new(&CARD_IN).delay((slot as f64 * 0.018).min(0.12)));
+    }
+    if config.show_icons {
+        match &entry.icon {
+            Some(EntryIcon::Glyph(glyph)) => {
+                card = card.child(
+                    el().size(config.icon_size, config.icon_size)
+                        .center()
+                        .child(text(glyph).font(type_::BODY)),
+                );
+            }
+            _ => {
+                if let Some(pixels) = s.entry_icon(entry) {
+                    card = card.child(
+                        el().size(config.icon_size, config.icon_size)
+                            .pixels(&pixels),
+                    );
+                }
+            }
+        }
+    }
+    card.child(
+        text(&entry.name)
+            .font(type_::BODY)
+            .color(colors.text)
+            .align(Align::Center)
+            .w(width - 12.0)
+            .truncate(),
+    )
+}
+
+pub fn view(s: &State, cx: &mut rune::Cx<State>) -> El {
     let colors = &s.config.colors;
     // Frosted glass: the captured desktop is drawn under the panel, which blurs what it covers
     // and tints it at `blur_opacity`; the transparent window keeps the desktop sharp outside
     // the panel. `blur = 0` (or no capture, as in headless runs) draws the plain background.
+    // The window follows this column's height (`fit_content_height`), so nothing below the
+    // bar and the tabs shows until something is typed.
     let glass = s.backdrop.is_some() && s.config.blur > 0.;
     let mut column = col()
         .key("launcher")
         .w_full()
-        .h_full()
         .padding(s.config.padding)
         .gap(s.config.padding);
     if glass {
@@ -799,26 +976,40 @@ pub fn view(s: &State, _: &mut rune::Cx<State>) -> El {
     if s.rounded {
         column = column.radius(s.config.corner_radius);
     }
+    column = column.child(input_el(s));
     if s.tabs.len() > 1 {
         column = column.child(tabs_el(s));
     }
-    column = column.child(input_el(s));
-    column = column.child(rows_el(s));
-    match &s.backdrop {
-        Some(backdrop) if glass => col()
+    if s.list_shown() {
+        let quick = s.quick_apps();
+        if !quick.is_empty() {
+            column = column.child(quick_cards_el(s, &quick));
+        }
+        column = column.child(results_el(s));
+    }
+    // The desktop is drawn in monitor coordinates, offset so the window's top-left lands on
+    // the monitor point under it. The launcher opens centered on its monitor, at the home
+    // height, and grows downward from there.
+    let backdrop = s.backdrop.as_ref().filter(|_| glass).map(|backdrop| {
+        let scale = cx.env().scale.max(0.1);
+        let width = backdrop.monitor.width as f32 / scale;
+        let height = backdrop.monitor.height as f32 / scale;
+        let home = s.config.home_height(s.tabs.len() > 1);
+        let left = (s.config.width - width) / 2.;
+        let top = (home - height) / 2.;
+        el().key("backdrop")
+            .absolute(left, top)
+            .w(width)
+            .h(height)
+            .pixels_fit(&backdrop.pixels, rune::SurfaceFit::Fill)
+    });
+    match backdrop {
+        Some(backdrop) => col()
             .key("glass")
             .w_full()
-            .h_full()
-            .child(
-                el()
-                    .key("backdrop")
-                    .w_full()
-                    .h_full()
-                    .pixels_fit(backdrop, rune::SurfaceFit::Fill),
-            )
-            // Out of flow so it overlays the backdrop instead of stacking beside it.
-            .child(column.absolute(0.0, 0.0)),
-        _ => column,
+            .child(backdrop)
+            .child(column),
+        None => column,
     }
 }
 
@@ -885,6 +1076,96 @@ mod tests {
             .entry_at(0)
             .map(|(_, entry)| entry.name.clone())
             .unwrap_or_default()
+    }
+
+    /// An Apps module whose entries were all launched once.
+    fn used_apps(lines: &str) -> Module {
+        let mut module = Module::new("Apps", "", crate::entries::dmenu_entries(lines));
+        module.kind = Some(ModuleKind::Apps);
+        module.history = Some(RefCell::new(crate::entries::History::default()));
+        for entry in module.entries().to_vec() {
+            module.record(&entry);
+        }
+        module
+    }
+
+    fn apps_runtime(module: Module) -> Runtime<State> {
+        let mut state = State::new(
+            vec![module],
+            vec![Tab::Module(0)],
+            0,
+            Config::default(),
+            IconResolver::new(None, 64),
+            None,
+            false,
+            None,
+        );
+        state.host = Host::fake();
+        let mut rt = Runtime::new(
+            state,
+            view,
+            (680.0, 500.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        rt.window_focus(true);
+        rt.frame(0.0);
+        rt
+    }
+
+    #[test]
+    fn empty_query_shows_only_the_bar_and_tabs() {
+        let rt = apps_runtime(used_apps("aa\nab"));
+        assert!(!rt.state.list_shown());
+        assert_eq!(rt.state.len(), 0);
+        assert!(rt.state.quick_apps().is_empty());
+    }
+
+    #[test]
+    fn typing_shows_quick_cards_and_the_list() {
+        let mut rt = apps_runtime(used_apps("aa\nab\nac\nad"));
+        type_text(&mut rt, "a");
+        let quick: Vec<String> = rt
+            .state
+            .quick_apps()
+            .iter()
+            .map(|hit| rt.state.entry_at_hit(*hit).unwrap().1.name)
+            .collect();
+        assert_eq!(quick, ["aa", "ab", "ac"]);
+        // The cards are presets: the arrows keep moving the list.
+        key(&mut rt, Key::Down, Mods::default());
+        enter(&mut rt, Mods::default());
+        assert_eq!(printed(&rt), ["ab"]);
+    }
+
+    #[test]
+    fn quick_card_press_launches_the_app() {
+        let mut rt = apps_runtime(used_apps("aa\nab\nac\nad"));
+        // Cards ignore the query: they stay even when nothing matches.
+        type_text(&mut rt, "zzz");
+        let hit = rt.state.quick_apps()[1];
+        rt.state.activate_hit(hit);
+        assert_eq!(printed(&rt), ["ab"]);
+        assert_eq!(exit_code(&rt), Some(0));
+    }
+
+    #[test]
+    fn quick_cards_skip_unused_apps() {
+        let mut module = Module::new("Apps", "", crate::entries::dmenu_entries("aa\nbb\ncc"));
+        module.kind = Some(ModuleKind::Apps);
+        module.history = Some(RefCell::new(crate::entries::History::default()));
+        module.record(&module.entries()[1].clone());
+        let mut rt = apps_runtime(module);
+        type_text(&mut rt, "a");
+        let quick: Vec<String> = rt
+            .state
+            .quick_apps()
+            .iter()
+            .map(|hit| rt.state.entry_at_hit(*hit).unwrap().1.name)
+            .collect();
+        assert_eq!(quick, ["bb"]);
     }
 
     #[test]

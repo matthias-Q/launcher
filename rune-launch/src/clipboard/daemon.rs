@@ -16,7 +16,7 @@ pub fn run(config: &ClipboardConfig) -> io::Result<()> {
     loop {
         let timeout = Store::load()
             .next_expiry()
-            .map(|expires| Duration::from_millis(expires.saturating_sub(store::now())))
+            .map(|expires| Duration::from_millis(expires.saturating_sub(store::now_millis())))
             .unwrap_or(Duration::from_secs(3600));
         match changes.recv_timeout(timeout) {
             Ok(()) => capture(backend, config),
@@ -54,12 +54,14 @@ fn expire(backend: Backend, config: &ClipboardConfig) {
     }
     save(&store);
 
-    if config.clear_expired_secrets
-        && let Some(current) = backend.read()
-        && expired.iter().any(|item| item.text == current)
-        && let Err(err) = backend.write("")
-    {
-        eprintln!("launch: failed to clear the clipboard: {err}");
+    if config.clear_expired_secrets {
+        if let Some(current) = backend.read() {
+            if expired.iter().any(|item| item.text == current) {
+                if let Err(err) = backend.write("") {
+                    eprintln!("launch: failed to clear the clipboard: {err}");
+                }
+            }
+        }
     }
 }
 

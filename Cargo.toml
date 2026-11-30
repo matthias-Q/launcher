@@ -1,24 +1,3 @@
 [workspace]
 resolver = "2"
-members = [".", "rune-launch"]
-
-# The original Freya launch package (kept untouched for comparison).
-[package]
-name = "launch"
-version = "0.1.0"
-edition = "2024"
-
-[dependencies]
-clap = { version = "4.6.7", features = ["derive"] }
-emojis = "0.9.1"
-freya = { version = "0.5.1", features = ["engine"] }
-nucleo-matcher = "0.3.1"
-resvg = { version = "0.49.0", default-features = false, features = ["svgz"] }
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1"
-toml = "1.2.1"
-x11rb = { version = "0.14.0", features = ["randr", "xfixes"] }
-
-[dev-dependencies]
-freya-core = "0.5.1"
-freya-testing = "0.5.1"
+members = ["rune-launch"]

@@ -13,18 +13,18 @@ mod windows;
 
 use std::io::{IsTerminal, Read};
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use config::Config;
 use icons::IconResolver;
 use modules::{Module, ModuleKind, Tab};
 use rune::{App, AppSpec, WindowOptions, WindowSpec};
 use ui::{DmenuOptions, State};
 
-/// Fuzzy searchable application launcher (rune port of `launch`).
+/// Fuzzy searchable application launcher.
 ///
 /// The config is read from `$XDG_CONFIG_HOME/launch/config.toml` unless `--config` is given.
 #[derive(Parser, Debug)]
-#[command(version, about)]
+#[command(name = "launch", version, about)]
 pub struct Args {
     /// Print a commented example config and exit.
     #[arg(long)]
@@ -57,17 +57,59 @@ pub struct Args {
     /// Never print typed text that has no match (dmenu).
     #[arg(long, requires = "dmenu")]
     pub no_custom: bool,
+
+    #[command(subcommand)]
+    pub command: Option<Cmd>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Cmd {
+    /// Clipboard history. Run `launch cliphist install-service` once to record the
+    /// clipboard, then bind `launch cliphist` to a key. Passwords and tokens are only
+    /// kept briefly.
+    Cliphist {
+        #[command(subcommand)]
+        command: Option<ClipCmd>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ClipCmd {
+    /// Open the clipboard history (the default).
+    Pick,
+    /// Watch the clipboard and record every change.
+    Daemon,
+    /// Print the history, newest first, one entry per line. Secrets are masked.
+    List,
+    /// Delete the whole history, including secrets.
+    Clear,
+    /// Install, enable and start the daemon as a systemd user service.
+    InstallService,
+    /// Stop, disable and remove the systemd user service.
+    UninstallService,
 }
 
 fn main() {
     // Rune's own tooling flags (`--snap`, `--tree`, `--script`, ...) share argv with ours and
     // are consumed by rune, not clap: strip them so `--config x --snap out.png` still parses.
-    let prog = std::env::args().next().unwrap_or_else(|| "rune-launch".to_string());
-    let args = Args::parse_from(std::iter::once(prog).chain(rune_tooling_stripped_args()));
+    let prog = std::env::args().next().unwrap_or_else(|| "launch".to_string());
+    let mut args = Args::parse_from(std::iter::once(prog).chain(rune_tooling_stripped_args()));
 
     if args.default_config {
         print!("{}", config::EXAMPLE);
         return;
+    }
+
+    if let Some(Cmd::Cliphist { command }) = &args.command {
+        let config = || Config::load(args.config.clone());
+        match command.as_ref().unwrap_or(&ClipCmd::Pick) {
+            ClipCmd::Pick => args.mode = Some(ModuleKind::Clipboard),
+            ClipCmd::Daemon => return exit_on_error(clipboard::daemon::run(&config().clipboard)),
+            ClipCmd::List => return clipboard::list(),
+            ClipCmd::Clear => return exit_on_error(clipboard::clear()),
+            ClipCmd::InstallService => return exit_on_error(clipboard::service::install()),
+            ClipCmd::UninstallService => return exit_on_error(clipboard::service::uninstall()),
+        }
     }
 
     let config = Config::load(args.config.clone());
@@ -84,7 +126,10 @@ fn main() {
         .map(|backdrop| {
             let pixels = rune::Pixels::new();
             pixels.set(backdrop.width, backdrop.height, backdrop.rgba);
-            pixels
+            ui::Backdrop {
+                pixels,
+                monitor: backdrop.monitor,
+            }
         });
     let tabs = build_tabs(&modules, &config, initial);
     let show_tabs = tabs.len() > 1;
@@ -105,7 +150,8 @@ fn main() {
         backdrop,
     );
 
-    let size = (config.width, config.window_height(show_tabs));
+    // The window follows its content: bar and tabs first, then the cards and the list.
+    let size = (config.width, config.home_height(show_tabs));
 
     // Scenes set the initial state for headless snapshots (`--list-scenes`, `--scene`).
     let scenes: &[(&str, fn(&mut State))] = &[
@@ -119,13 +165,25 @@ fn main() {
             let (width, height, rgba) = backdrop::synthetic();
             let pixels = rune::Pixels::new();
             pixels.set(width, height, rgba);
-            s.backdrop = Some(pixels);
+            // A 1920x1080 desktop, like a real capture downscaled by BACKDROP_SCALE.
+            s.backdrop = Some(ui::Backdrop {
+                pixels,
+                monitor: backdrop::Monitor {
+                    x: 0,
+                    y: 0,
+                    width: width * 4,
+                    height: height * 4,
+                },
+            });
         }),
     ];
 
     let mut spec = AppSpec::new("Launch", size, || unreachable!(), ui::view);
     spec.scenes = scenes;
     let app = App::new(spec)
+        .fit_content_height()
+        // Map at a fixed size so tiling window managers float the launcher.
+        .float_on_open()
         .init(move || state)
         .on_focus(|s: &mut State, focused, _tx| {
             let had = s.focused;
@@ -160,6 +218,13 @@ fn main() {
     });
 }
 
+fn exit_on_error(result: std::io::Result<()>) {
+    if let Err(err) = result {
+        eprintln!("launch: {err}");
+        std::process::exit(1);
+    }
+}
+
 fn open_tab(s: &mut State, kind: ModuleKind) {
     s.active = s
         .tabs
@@ -188,7 +253,7 @@ fn capture_desktop() -> Option<backdrop::Backdrop> {
     match backdrop::pointer_monitor().and_then(backdrop::capture) {
         Ok(backdrop) => Some(backdrop),
         Err(err) => {
-            eprintln!("rune-launch: cannot capture the desktop to blur: {err}");
+            eprintln!("launch: cannot capture the desktop to blur: {err}");
             None
         }
     }

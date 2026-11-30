@@ -3,6 +3,11 @@ name = "rune-launch"
 version = "0.1.0"
 edition = "2021"
 
+# The launcher installs as `launch`.
+[[bin]]
+name = "launch"
+path = "src/main.rs"
+
 [dependencies]
 rune = { path = "../../rune-src/crates/rune" }
 clap = { version = "4.6.7", features = ["derive"] }
